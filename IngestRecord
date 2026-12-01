@@ -1,12 +1,17 @@
-package com.training.flink;
+package com.training.flink.exercise;
+
+import static com.training.flink.util.InOut.*;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.Objects;
 
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.FilterFunction;
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.functions.RichMapFunction;
+import org.apache.flink.connector.kafka.sink.KafkaSink;
+import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.streaming.api.datastream.DataStream;
 
 import com.training.flink.Runner.Job;
@@ -37,21 +42,17 @@ public class IngestRecord extends Job {
 
 	@Override
 	public void run() throws Exception {
-		// txnId|accountId|rail|amountUsd|abaRoutingNumber|status
-		DataStream<String> rawEvents = env.fromData( //
-				"TXN-9001|ACCT-4829103847|FEDWIRE|250000.00|021000021|APPROVED",
-				"TXN-9002|ACCT-7739201948|ACH|12500.00|121000358|APPROVED",
-				"TXN-9003|ACCT-1109283746|RTP|450.50|026009593|APPROVED",
-				"TXN-9004|ACCT-5548392019|ZELLE|1200.00|011401533|DECLINED",
-				"TXN-9005|ACCT-6677889900|FEDWIRE|15000.00|021000021|APPROVED", //
-				"MALFORMED_EVENT_LINE");
-
-		DataStream<PaymentEvent> parsedEvents = rawEvents.map(IngestRecord::parseEvent).filter(Objects::nonNull);
+		KafkaSource<String> source = kafkaSource("wire");
+		KafkaSink<String> sink = kafkaSink("alert");
+		
+		DataStream<String> stream = env.fromSource(source, WatermarkStrategy.noWatermarks(), name() + " Source");		
+		DataStream<PaymentEvent> parsedEvents = stream.map(IngestRecord::parseEvent).filter(Objects::nonNull);
 		DataStream<PaymentEvent> approvedEvents = parsedEvents.filter(new ApprovedPaymentFilter());
 
 		DataStream<CompliancePaymentAlert> enrichedAlerts = approvedEvents
 				.map(new BankingRiskEnricher(new BigDecimal("10000.00")));
 		enrichedAlerts.print();
+		enrichedAlerts.map(alert -> alert.toString()).sinkTo(sink).name("Kafka Alerts");
 
 		env.execute("Payment Enrichment Job");
 	}
