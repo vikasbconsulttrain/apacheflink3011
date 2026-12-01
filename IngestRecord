@@ -1,0 +1,131 @@
+package com.training.flink;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Objects;
+
+import org.apache.flink.api.common.functions.FilterFunction;
+import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.api.common.functions.RichMapFunction;
+import org.apache.flink.streaming.api.datastream.DataStream;
+
+import com.training.flink.Runner.Job;
+
+/**
+ * A US commercial bank ingests a real-time stream of payment events (FEDWIRE,
+ * ACH, RTP, and ZELLE) from core payment rails. Before events reach downstream
+ * compliance and treasury dashboards, build an application that transforms raw
+ * payment records into business-oriented risk and routing outputs.
+ * 
+ * Requirements: * Parse and filter valid USD transactions: Accept raw
+ * pipe-delimited payment messages
+ * (txnId|accountId|rail|amountUsd|routingNumber|status), drop malformed or
+ * non-APPROVED events using a custom FilterFunction.
+ * 
+ * * Enrich with business risk & compliance rules: Use a custom RichMapFunction
+ * (with open() initialization for runtime configuration such as a high-value
+ * reporting threshold of $10,000.00 for US currency transaction reporting
+ * workflows) to classify each transaction into a business risk tier (STANDARD,
+ * ELEVATED_ACH, CTR_REVIEW, or WIRE_HIGH_VALUE) and assign a routing queue
+ * (OPS_STANDARD, COMPLIANCE_CTR, or TREASURY_WIRE).
+ * 
+ * * Mask sensitive account identifiers: Format a business-ready output record
+ * (CompliancePaymentAlert) that masks the account ID (showing only the last 4
+ * characters) and emits clean, structured alerts. *
+ */
+public class IngestRecord extends Job {
+
+	@Override
+	public void run() throws Exception {
+		// txnId|accountId|rail|amountUsd|abaRoutingNumber|status
+		DataStream<String> rawEvents = env.fromData( //
+				"TXN-9001|ACCT-4829103847|FEDWIRE|250000.00|021000021|APPROVED",
+				"TXN-9002|ACCT-7739201948|ACH|12500.00|121000358|APPROVED",
+				"TXN-9003|ACCT-1109283746|RTP|450.50|026009593|APPROVED",
+				"TXN-9004|ACCT-5548392019|ZELLE|1200.00|011401533|DECLINED",
+				"TXN-9005|ACCT-6677889900|FEDWIRE|15000.00|021000021|APPROVED", //
+				"MALFORMED_EVENT_LINE");
+
+		DataStream<PaymentEvent> parsedEvents = rawEvents.map(IngestRecord::parseEvent).filter(Objects::nonNull);
+		DataStream<PaymentEvent> approvedEvents = parsedEvents.filter(new ApprovedPaymentFilter());
+
+		DataStream<CompliancePaymentAlert> enrichedAlerts = approvedEvents
+				.map(new BankingRiskEnricher(new BigDecimal("10000.00")));
+		enrichedAlerts.print();
+
+		env.execute("Payment Enrichment Job");
+	}
+
+	private static PaymentEvent parseEvent(String line) {
+		if (line == null || line.isBlank()) { return null; }
+		String[] parts = line.split("\\|");
+		if (parts.length != 6) { return null; }
+		try {
+			BigDecimal amount = new BigDecimal(parts[3].trim()).setScale(2, RoundingMode.HALF_UP);
+			return new PaymentEvent(parts[0].trim(), parts[1].trim(), parts[2].trim().toUpperCase(), amount,
+					parts[4].trim(), parts[5].trim().toUpperCase());
+		} catch (NumberFormatException ex) {
+			return null;
+		}
+	}
+
+	@SuppressWarnings("serial")
+	public static class ApprovedPaymentFilter implements FilterFunction<PaymentEvent> {
+		@Override
+		public boolean filter(PaymentEvent event) {
+			return "APPROVED".equals(event.status) && event.amountUsd.compareTo(BigDecimal.ZERO) > 0;
+		}
+	}
+
+	@SuppressWarnings("serial")
+	public static class BankingRiskEnricher extends RichMapFunction<PaymentEvent, CompliancePaymentAlert> {
+
+		private final BigDecimal reportingThresholdUsd;
+		private transient BigDecimal effectiveThreshold;
+
+		public BankingRiskEnricher(BigDecimal reportingThresholdUsd) {
+			this.reportingThresholdUsd = reportingThresholdUsd;
+		}
+
+		@Override
+		public void open(OpenContext openContext) {
+			this.effectiveThreshold = reportingThresholdUsd.setScale(2, RoundingMode.HALF_UP);
+		}
+
+		@Override
+		public CompliancePaymentAlert map(PaymentEvent event) {
+			boolean exceedsThreshold = event.amountUsd.compareTo(effectiveThreshold) >= 0;
+
+			String riskTier;
+			String routingQueue;
+
+			if ("FEDWIRE".equals(event.rail) && exceedsThreshold) {
+				riskTier = "WIRE_HIGH_VALUE";
+				routingQueue = "TREASURY_WIRE";
+			} else if (exceedsThreshold) {
+				riskTier = "CTR_REVIEW";
+				routingQueue = "COMPLIANCE_CTR";
+			} else if ("ACH".equals(event.rail) && event.amountUsd.compareTo(new BigDecimal("5000.00")) >= 0) {
+				riskTier = "ELEVATED_ACH";
+				routingQueue = "OPS_ACH_REVIEW";
+			} else {
+				riskTier = "STANDARD";
+				routingQueue = "OPS_STANDARD";
+			}
+
+			return new CompliancePaymentAlert(event.txnId, maskAccount(event.accountId), event.rail, event.amountUsd,
+					event.abaRoutingNumber, riskTier, routingQueue);
+		}
+
+		private String maskAccount(String accountId) {
+			if (accountId == null || accountId.length() <= 4) { return "****"; }
+			return "****" + accountId.substring(accountId.length() - 4);
+		}
+	}
+
+	public static record PaymentEvent(String txnId, String accountId, String rail, BigDecimal amountUsd,
+			String abaRoutingNumber, String status) {};
+
+	public static record CompliancePaymentAlert(String txnId, String maskedAccountId, String rail, BigDecimal amountUsd,
+			String abaRoutingNumber, String riskTier, String routingQueue) {};
+}
